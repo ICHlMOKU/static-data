@@ -1,0 +1,98 @@
+name: titles
+
+# Every film and television programme in Wikidata — is it a film, its first year, its genres — written into 256 files by a
+# hash of the title, weekly. The ClarityTV apps look a guide programme's TITLE up in them when the guide itself says
+# nothing about it (Ghostbusters, JAG, CSI stayed grey), and colour it by what Wikidata says, with their own table.
+#
+# Public data only: Wikidata is CC0, read from QLever's public mirror with a named User-Agent; no key, no user data. The
+# output sits in the guide's own R2 bucket (claritytv-epg, epg.claritytv.app) behind the edge cache, beside the guide's
+# buckets. No Worker is involved. Each build goes to its own folder, t/<build>/ (a file's genre numbers point into its
+# own build's genres.json.gz), then t/stamp.json names it; the daily build.yml copies that stamp into manifest.json as
+# `titles`, so the apps switch builds only once every file is up, and the guide's kill switch (enabled=false) stops this
+# too. The two newest builds are kept: an app still on last week's reads it until the next manifest.
+
+on:
+  schedule:
+    # Mondays 03:41 UTC — off the hour (build.yml: GitHub drops schedules on the hour under load), and done before the
+    # daily guide build at 04:23 copies its stamp into the manifest.
+    - cron: '41 3 * * 1'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: titles
+  cancel-in-progress: false
+
+jobs:
+  titles:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read Wikidata, write the title files
+        run: python3 titles/build_titles.py d/t
+
+      # The script refuses a pull under 400,000 titles. This compares with what is published and refuses a cliff — a
+      # mirror that answered part of a set must not replace a whole build.
+      - name: Gate — never publish a smaller or oversized build
+        run: |
+          # ?at= busts the edge copy: the host keeps .json 4 h (measured: max-age=14400), a 404 included.
+          curl -sL --max-time 30 -o live.json "https://epg.claritytv.app/t/stamp.json?at=$(date +%s)" || true
+          python3 - <<'PY'
+          import json, sys
+          new = json.load(open('d/t/stamp.json'))
+          print('this run :', new)
+          if new['bytes'] > 100 * 1024 * 1024:
+              print(f"::error::{new['bytes']} bytes of title files — refusing"); sys.exit(1)
+          try:
+              live = json.load(open('live.json'))
+          except Exception as e:
+              print(f'::warning::no published titles stamp ({e}) — regression gate skipped'); sys.exit(0)
+          print('published:', live)
+          if new['titles'] < live['titles'] * 0.9 or new['keys'] < live['keys'] * 0.9:
+              print(f"::error::REFUSING — titles {live['titles']:,} -> {new['titles']:,}, keys {live['keys']:,} -> {new['keys']:,}")
+              sys.exit(1)
+          print('regression gate passed')
+          PY
+
+      # S3 API with the R2 keys, as build.yml (wrangler's REST route refused every token, 2026-08-11). The files first,
+      # the stamp LAST, so nothing names a build before all of it is up. A build's files never change, so they are
+      # cached a week; the stamp 15 minutes.
+      - name: Upload to R2
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ENDPOINT: https://5e40eadca69a1af57130c46c7436ac8d.r2.cloudflarestorage.com
+        run: |
+          if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
+            echo "::error::no R2_S3_* secrets — nothing published"; exit 1
+          fi
+          BUILD=$(python3 -c "import json,re; print(re.sub(r'[^0-9]', '', json.load(open('d/t/stamp.json'))['generated']))")
+          aws s3 cp d/t "s3://claritytv-epg/t/$BUILD" --recursive --exclude "stamp.json" --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/gzip --cache-control "public, max-age=604800" --only-show-errors
+          aws s3 cp d/t/stamp.json "s3://claritytv-epg/t/stamp.json" --endpoint-url "$R2_ENDPOINT" \
+            --content-type application/json --cache-control "public, max-age=900" --only-show-errors
+          echo "uploaded $(ls d/t/*.json.gz | wc -l) files to t/$BUILD and the stamp"
+          # Keep the two newest builds AND the one the live manifest names (a second run before the 04:23 guide build
+          # would otherwise make it the third newest and delete what every device is reading). Unreadable manifest: keep all.
+          NAMED=$(curl -sL --max-time 30 "https://epg.claritytv.app/manifest.json?at=$(date +%s)" \
+                  | python3 -c "import json,re,sys; print(re.sub(r'[^0-9]', '', json.load(sys.stdin).get('titles') or ''))" \
+                  2>/dev/null || echo UNKNOWN)
+          echo "the manifest names build: ${NAMED:-none}"
+          if [ "$NAMED" = UNKNOWN ]; then echo "manifest unreadable — nothing removed"; exit 0; fi
+          for old in $(aws s3 ls "s3://claritytv-epg/t/" --endpoint-url "$R2_ENDPOINT" | awk '/PRE [0-9]+\//{print $2}' \
+                       | tr -d / | sort -r | tail -n +3); do
+            if [ "$old" = "$NAMED" ]; then echo "kept t/$old (the manifest names it)"; continue; fi
+            aws s3 rm "s3://claritytv-epg/t/$old" --recursive --endpoint-url "$R2_ENDPOINT" --only-show-errors
+            echo "removed t/$old"
+          done
+
+      - name: Report failure
+        if: failure()
+        run: echo "::error::Title build failed — the PREVIOUS title files stay live; the apps keep reading them."

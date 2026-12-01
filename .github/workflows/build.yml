@@ -298,12 +298,27 @@ jobs:
           with gzip.open('d/alias.json.gz', 'wb', compresslevel=9) as f:
               f.write(json.dumps(alias, separators=(',', ':'), ensure_ascii=False).encode())
 
+          # The weekly title files' build (titles.yml writes t/stamp.json after the files): named here, so the apps read
+          # only a build whose files are all up, and this switch stops them too. A stamp that cannot be read keeps the
+          # one already published — a network blip must not turn the apps' title lookup off for a day.
+          import urllib.request
+          def _get_json(url):
+              try:
+                  with urllib.request.urlopen(url, timeout=30) as r: return json.load(r)
+              except Exception as e:
+                  print('not read:', url, e); return {}
+          # ?at= busts the edge copy: the host keeps .json 4 h (measured: max-age=14400), a 404 included.
+          titles = _get_json(f'https://epg.claritytv.app/t/stamp.json?at={int(datetime.datetime.utcnow().timestamp())}').get('generated') \
+              or _get_json('https://epg.claritytv.app/manifest.json').get('titles')
+
           # manifest.json — small, short-cached, and the FLEET KILL SWITCH: set enabled=false
           # here (one R2 upload) and every app stops fetching buckets within its manifest TTL.
-          json.dump({'version': 2, 'enabled': True,
-                     'generated': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
-                     'channels': n_keys, 'programmes': n_pr, 'aliases': n_alias},
-                    open('d/manifest.json', 'w'))
+          manifest = {'version': 2, 'enabled': True,
+                      'generated': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
+                      'channels': n_keys, 'programmes': n_pr, 'aliases': n_alias}
+          if titles: manifest['titles'] = titles
+          json.dump(manifest, open('d/manifest.json', 'w'))
+          print('titles build:', titles)
 
           print(f'keys={n_keys} programmes={n_pr} aliases={n_alias} bucketMB={total/1048576:.1f}')
           open('counts.txt', 'w').write(f'{n_keys} {n_pr} {total}\n')
