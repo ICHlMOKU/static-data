@@ -7,9 +7,9 @@ name: titles
 # Public data only: Wikidata is CC0, read from QLever's public mirror with a named User-Agent; no key, no user data. The
 # output sits in the guide's own R2 bucket (claritytv-epg, epg.claritytv.app) behind the edge cache, beside the guide's
 # buckets. No Worker is involved. Each build goes to its own folder, t/<build>/ (a file's genre numbers point into its
-# own build's genres.json.gz), then t/stamp.json names it; the daily build.yml copies that stamp into manifest.json as
-# `titles`, so the apps switch builds only once every file is up, and the guide's kill switch (enabled=false) stops this
-# too. The two newest builds are kept: an app still on last week's reads it until the next manifest.
+# own build's genres.json.gz), then t/stamp.json names it and the live manifest.json gains it as `titles` (the daily
+# build.yml carries it on from the stamp), so the apps switch builds only once every file is up, and the guide's kill
+# switch (enabled=false) stops this too. The two newest builds are kept: an app still on last week's reads it until the next manifest.
 
 on:
   schedule:
@@ -79,6 +79,30 @@ jobs:
           aws s3 cp d/t/stamp.json "s3://claritytv-epg/t/stamp.json" --endpoint-url "$R2_ENDPOINT" \
             --content-type application/json --cache-control "public, max-age=900" --only-show-errors
           echo "uploaded $(ls d/t/*.json.gz | wc -l) files to t/$BUILD and the stamp"
+          # The live manifest names this build now, so the apps switch within its cache time rather than after the next
+          # guide build (build.yml carries it on from the stamp). Every other field — the kill switch included — is
+          # copied as it is; a manifest that cannot be read is left alone.
+          STAMP=$(python3 -c "import json; print(json.load(open('d/t/stamp.json'))['generated'])")
+          curl -sL --max-time 30 -o live_manifest.json "https://epg.claritytv.app/manifest.json?at=$(date +%s)" || true
+          if python3 - "$STAMP" <<'PY'
+          import json, sys
+          try:
+              m = json.load(open('live_manifest.json'))
+          except Exception as e:
+              print('live manifest unreadable:', e); sys.exit(1)
+          if not isinstance(m, dict) or 'generated' not in m or 'enabled' not in m:
+              print('live manifest not the guide\'s shape'); sys.exit(1)
+          m['titles'] = sys.argv[1]
+          json.dump(m, open('titled_manifest.json', 'w'))
+          print('manifest:', m)
+          PY
+          then
+            aws s3 cp titled_manifest.json "s3://claritytv-epg/manifest.json" --endpoint-url "$R2_ENDPOINT" \
+              --content-type application/json --cache-control "public, max-age=900" --only-show-errors
+            echo "the manifest names titles build $STAMP"
+          else
+            echo "::warning::live manifest left as it was — the next guide build names the titles build"
+          fi
           # Keep the two newest builds AND the one the live manifest names (a second run before the 04:23 guide build
           # would otherwise make it the third newest and delete what every device is reading). Unreadable manifest: keep all.
           NAMED=$(curl -sL --max-time 30 "https://epg.claritytv.app/manifest.json?at=$(date +%s)" \
