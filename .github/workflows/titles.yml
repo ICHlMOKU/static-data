@@ -29,6 +29,16 @@ jobs:
   titles:
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    # The R2 keys for every step: the published stamp and manifest are READ through R2's own API too — the public host
+    # answers GitHub's runners with something that is not JSON (2026-12-02, run 46789436670: "live manifest unreadable:
+    # Expecting value", while the same GET from a home line returns the manifest).
+    env:
+      AWS_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+      AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+      AWS_DEFAULT_REGION: auto
+      AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+      AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+      R2_ENDPOINT: https://5e40eadca69a1af57130c46c7436ac8d.r2.cloudflarestorage.com
     steps:
       - uses: actions/checkout@v4
 
@@ -39,8 +49,8 @@ jobs:
       # mirror that answered part of a set must not replace a whole build.
       - name: Gate — never publish a smaller or oversized build
         run: |
-          # ?at= busts the edge copy: the host keeps .json 4 h (measured: max-age=14400), a 404 included.
-          curl -sL --max-time 30 -o live.json "https://epg.claritytv.app/t/stamp.json?at=$(date +%s)" || true
+          aws s3 cp "s3://claritytv-epg/t/stamp.json" live.json --endpoint-url "$R2_ENDPOINT" --only-show-errors \
+            || echo "no published stamp read (a first run has none)"
           python3 - <<'PY'
           import json, sys
           new = json.load(open('d/t/stamp.json'))
@@ -62,13 +72,6 @@ jobs:
       # the stamp LAST, so nothing names a build before all of it is up. A build's files never change, so they are
       # cached a week; the stamp 15 minutes.
       - name: Upload to R2
-        env:
-          AWS_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
-          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
-          AWS_DEFAULT_REGION: auto
-          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
-          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
-          R2_ENDPOINT: https://5e40eadca69a1af57130c46c7436ac8d.r2.cloudflarestorage.com
         run: |
           if [ -z "$AWS_ACCESS_KEY_ID" ] || [ -z "$AWS_SECRET_ACCESS_KEY" ]; then
             echo "::error::no R2_S3_* secrets — nothing published"; exit 1
@@ -83,7 +86,8 @@ jobs:
           # guide build (build.yml carries it on from the stamp). Every other field — the kill switch included — is
           # copied as it is; a manifest that cannot be read is left alone.
           STAMP=$(python3 -c "import json; print(json.load(open('d/t/stamp.json'))['generated'])")
-          curl -sL --max-time 30 -o live_manifest.json "https://epg.claritytv.app/manifest.json?at=$(date +%s)" || true
+          aws s3 cp "s3://claritytv-epg/manifest.json" live_manifest.json --endpoint-url "$R2_ENDPOINT" --only-show-errors \
+            || echo "the live manifest not read"
           if python3 - "$STAMP" <<'PY'
           import json, sys
           try:
@@ -105,7 +109,7 @@ jobs:
           fi
           # Keep the two newest builds AND the one the live manifest names (a second run before the 04:23 guide build
           # would otherwise make it the third newest and delete what every device is reading). Unreadable manifest: keep all.
-          NAMED=$(curl -sL --max-time 30 "https://epg.claritytv.app/manifest.json?at=$(date +%s)" \
+          NAMED=$(aws s3 cp "s3://claritytv-epg/manifest.json" - --endpoint-url "$R2_ENDPOINT" 2>/dev/null \
                   | python3 -c "import json,re,sys; print(re.sub(r'[^0-9]', '', json.load(sys.stdin).get('titles') or ''))" \
                   2>/dev/null || echo UNKNOWN)
           echo "the manifest names build: ${NAMED:-none}"

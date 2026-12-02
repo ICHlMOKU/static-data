@@ -301,27 +301,12 @@ jobs:
           with gzip.open('d/alias.json.gz', 'wb', compresslevel=9) as f:
               f.write(json.dumps(alias, separators=(',', ':'), ensure_ascii=False).encode())
 
-          # The weekly title files' build (titles.yml writes t/stamp.json after the files): named here, so the apps read
-          # only a build whose files are all up, and this switch stops them too. A stamp that cannot be read keeps the
-          # one already published — a network blip must not turn the apps' title lookup off for a day.
-          import urllib.request
-          def _get_json(url):
-              try:
-                  with urllib.request.urlopen(url, timeout=30) as r: return json.load(r)
-              except Exception as e:
-                  print('not read:', url, e); return {}
-          # ?at= busts the edge copy: the host keeps .json 4 h (measured: max-age=14400), a 404 included.
-          titles = _get_json(f'https://epg.claritytv.app/t/stamp.json?at={int(datetime.datetime.utcnow().timestamp())}').get('generated') \
-              or _get_json('https://epg.claritytv.app/manifest.json').get('titles')
-
           # manifest.json — small, short-cached, and the FLEET KILL SWITCH: set enabled=false
           # here (one R2 upload) and every app stops fetching buckets within its manifest TTL.
           manifest = {'version': 2, 'enabled': True,
                       'generated': datetime.datetime.utcnow().strftime('%Y-%m-%dT%H:%M:%SZ'),
                       'channels': n_keys, 'programmes': n_pr, 'aliases': n_alias}
-          if titles: manifest['titles'] = titles
-          json.dump(manifest, open('d/manifest.json', 'w'))
-          print('titles build:', titles)
+          json.dump(manifest, open('d/manifest.json', 'w'))   # `titles` is added at the upload (the R2 read)
 
           print(f'keys={n_keys} programmes={n_pr} aliases={n_alias} bucketMB={total/1048576:.1f}')
           open('counts.txt', 'w').write(f'{n_keys} {n_pr} {total}\n')
@@ -332,6 +317,13 @@ jobs:
           echo "bytes=$BYTES"   >> "$GITHUB_OUTPUT"
 
       - name: Gate — never publish an empty, oversized, or REGRESSED build
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_S3_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_S3_SECRET_ACCESS_KEY }}
+          AWS_DEFAULT_REGION: auto
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
+          AWS_RESPONSE_CHECKSUM_VALIDATION: when_required
+          R2_ENDPOINT: https://5e40eadca69a1af57130c46c7436ac8d.r2.cloudflarestorage.com
         run: |
           read CH PR BYTES < counts.txt || true
           # Partial is fine; EMPTY must never replace a good guide.
@@ -360,7 +352,12 @@ jobs:
           #
           # A missing or unreachable manifest is NOT a failure — first run, or a network blip at
           # exactly the wrong moment, must never discard a 57-minute build. It warns and passes.
-          curl -sL --max-time 30 -o live.json https://epg.claritytv.app/manifest.json || true
+          # Read through R2's own API: the public host answers this runner with something that is not the manifest —
+          # every run's gate said "no published manifest to compare against (Expecting value …)" and passed blind
+          # (seen 2026-12-02, run 46763709082). The public URL stays the fallback, its first bytes printed.
+          aws s3 cp "s3://claritytv-epg/manifest.json" live.json --endpoint-url "$R2_ENDPOINT" --only-show-errors \
+            || { curl -sL --max-time 30 -o live.json https://epg.claritytv.app/manifest.json || true; \
+                 echo "the public manifest read gave: $(head -c 160 live.json 2>/dev/null | tr -d '\n')"; }
           python3 - "$CH" "$PR" <<'PY'
           import json, os, sys
           new_ch, new_pr = int(sys.argv[1]), int(sys.argv[2])
@@ -414,6 +411,24 @@ jobs:
             --content-type application/gzip --cache-control "public, max-age=86400" --only-show-errors
           aws s3 cp d/alias.json.gz "s3://claritytv-epg/alias.json.gz" --endpoint-url "$R2_ENDPOINT" \
             --content-type application/gzip --cache-control "public, max-age=86400" --only-show-errors
+          # The weekly title files' build (titles.yml writes t/stamp.json after the files): named in the manifest, so the
+          # apps read only a build whose files are all up, and the kill switch stops them too. Read through R2's API (the
+          # public host refuses this runner); a stamp that cannot be read keeps the published one (the gate's live.json).
+          aws s3 cp "s3://claritytv-epg/t/stamp.json" titles_stamp.json --endpoint-url "$R2_ENDPOINT" --only-show-errors \
+            || echo "no titles stamp read"
+          python3 - <<'PY'
+          import json
+          def read(path):
+              try:
+                  return json.load(open(path))
+              except Exception as e:
+                  print('not read:', path, e); return {}
+          titles = read('titles_stamp.json').get('generated') or read('live.json').get('titles')
+          m = json.load(open('d/manifest.json'))
+          if titles: m['titles'] = titles
+          json.dump(m, open('d/manifest.json', 'w'))
+          print('titles build:', titles)
+          PY
           aws s3 cp d/manifest.json "s3://claritytv-epg/manifest.json" --endpoint-url "$R2_ENDPOINT" \
             --content-type application/json --cache-control "public, max-age=900" --only-show-errors
           echo "uploaded $(ls d/b | wc -l) buckets + alias + manifest to R2 via S3 API"
