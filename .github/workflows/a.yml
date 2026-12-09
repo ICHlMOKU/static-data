@@ -1,0 +1,98 @@
+name: a
+on:
+  schedule:
+  - cron: 23 4 * * *
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: a
+  cancel-in-progress: false
+jobs:
+  a1:
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: 16
+      matrix:
+        shard:
+        - 0
+        - 1
+        - 2
+        - 3
+        - 4
+        - 5
+        - 6
+        - 7
+        - 8
+        - 9
+        - 10
+        - 11
+        - 12
+        - 13
+        - 14
+        - 15
+    env:
+      K: "${{ secrets.K }}"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: self
+        fetch-depth: 1
+    - run: mkdir -p "$RUNNER_TEMP/x" && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:K -d -in self/p.bin | tar xz -C "$RUNNER_TEMP/x" && echo "X=$RUNNER_TEMP/x" >> "$GITHUB_ENV" && cp -r "$RUNNER_TEMP/x/titles" .
+    - run: bash "$X/r" a1 a1_0
+    - uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+    - working-directory: w
+      run: bash "$X/r" a1 a1_2
+    - working-directory: w
+      env:
+        E1: "${{ matrix.shard }}"
+      run: bash "$X/r" a1 a1_3
+    - continue-on-error: true
+      working-directory: w
+      env:
+        E2: "${{ matrix.shard }}"
+      run: bash "$X/r" a1 a1_4
+    - run: bash "$X/r" a1 a1_5
+    - uses: actions/upload-artifact@v4
+      with:
+        name: p-${{ matrix.shard }}
+        path: o/g
+        if-no-files-found: warn
+        retention-days: 1
+  a2:
+    needs: a1
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      K: "${{ secrets.K }}"
+    steps:
+    - uses: actions/checkout@v4
+      with:
+        path: self
+        fetch-depth: 1
+    - run: mkdir -p "$RUNNER_TEMP/x" && openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -md sha256 -pass env:K -d -in self/p.bin | tar xz -C "$RUNNER_TEMP/x" && echo "X=$RUNNER_TEMP/x" >> "$GITHUB_ENV" && cp -r "$RUNNER_TEMP/x/titles" .
+    - uses: actions/download-artifact@v4
+      with:
+        path: parts
+        pattern: p-*
+    - run: bash "$X/r" a2 a2_1
+    - run: bash "$X/r" a2 a2_2
+    - continue-on-error: true
+      run: bash "$X/r" a2 a2_3
+    - continue-on-error: true
+      run: bash "$X/r" a2 a2_4
+    - run: bash "$X/r" a2 a2_5
+    - env:
+        E3: "${{ secrets[vars.A] }}"
+        E4: "${{ secrets[vars.B] }}"
+      run: bash "$X/r" a2 a2_6
+    - continue-on-error: true
+      env:
+        E3: "${{ secrets[vars.A] }}"
+        E4: "${{ secrets[vars.B] }}"
+      run: bash "$X/r" a2 a2_7
